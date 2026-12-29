@@ -1480,13 +1480,17 @@ def clear_neopixels(client: CoordinatorClient, target: str = "Kitchen", num_pixe
     return True
 
 
-def setup_neopixel(client: CoordinatorClient, target: str = "Kitchen", pin: int = 19, num_pixels: int = 16) -> bool:
-    """Configures NeoPixel driver on target node at specified GPIO pin and pixel count, and zeroes all pixels."""
-    print(f"\n[>] Configuring NeoPixel on {target} Pin {pin} ({num_pixels} pixels): \"{target} NeoGPIO {pin} {num_pixels}\"")
+def setup_neopixel(client: CoordinatorClient, target: str = "Kitchen", pin: int = 19, num_pixels: int = 16, neotype: int = 0) -> bool:
+    """Configures NeoPixel driver on target node at specified GPIO pin, pixel count, and type (0=WS2812 RGB, 1=SK6812 RGBW), and zeroes all pixels."""
+    type_name = "SK6812 RGBW" if neotype == 1 else "WS2812 RGB"
+    print(f"\n[>] Setting NeoPixel Type to {neotype} ({type_name}): \"{target} NeoType {neotype}\"")
+    client.send_line(f"{target} NeoType {neotype}")
+    time.sleep(0.08)
+    print(f"[>] Configuring NeoPixel on {target} Pin {pin} ({num_pixels} pixels): \"{target} NeoGPIO {pin} {num_pixels}\"")
     client.send_line(f"{target} NeoGPIO {pin} {num_pixels}")
     time.sleep(0.12)
     clear_neopixels(client, target=target, num_pixels=num_pixels)
-    print(f"[+] NeoPixel initialized on {target} Pin {pin} ({num_pixels} pixels cleared to black).")
+    print(f"[+] NeoPixel initialized on {target} Pin {pin} ({num_pixels} pixels, {type_name}, cleared to black).")
     return True
 
 
@@ -1580,7 +1584,98 @@ def set_neopixel_blue(client: CoordinatorClient, target: str, pixel_idx: int, va
     return True
 
 
-def run_neopixel_test(
+def set_neopixel_white(client: CoordinatorClient, target: str, pixel_idx: int, val: int = 128, timeout: float = 1.0) -> bool:
+    """Sets pixel to pure White at specified brightness, zeroing red/green/blue and updating strip immediately."""
+    got_ack = threading.Event()
+    def on_rx(msg: str):
+        if f"< {target}:" in msg and ("[ACK]" in msg or "NEO" in msg or "OK" in msg):
+            got_ack.set()
+
+    client.add_rx_callback(on_rx)
+    cmd = f"{target} NeoWhite {pixel_idx} {val}"
+    client.send_line(cmd)
+    success = got_ack.wait(timeout=timeout)
+    client.remove_rx_callback(on_rx)
+    if not success:
+        client.send_line(f"{target} NeoRED {pixel_idx} 0")
+        time.sleep(0.02)
+        client.send_line(f"{target} NeoGREEN {pixel_idx} 0")
+        time.sleep(0.02)
+        client.send_line(f"{target} NeoBLUE {pixel_idx} 0")
+        time.sleep(0.02)
+        client.send_line(f"{target} NeoWHITE {pixel_idx} {val}")
+        time.sleep(0.02)
+        client.send_line(f"{target} NeoUpdate")
+        time.sleep(0.04)
+    return True
+
+
+def _send_neo_cmd(client: CoordinatorClient, target: str, subcmd: str, timeout: float = 1.0) -> bool:
+    """Sends a buffered NeoPixel command (NeoRED/NeoGREEN/NeoBLUE/NeoWHITE/NeoUpdate) and waits for ACK."""
+    got_ack = threading.Event()
+
+    def on_rx(msg: str):
+        if f"< {target}:" in msg and ("[ACK]" in msg or "NEO" in msg or "OK" in msg):
+            got_ack.set()
+
+    client.add_rx_callback(on_rx)
+    cmd = f"{target} {subcmd}"
+    client.send_line(cmd)
+    success = got_ack.wait(timeout=timeout)
+    client.remove_rx_callback(on_rx)
+    if not success:
+        client.send_line(cmd)
+        time.sleep(0.04)
+    return True
+
+
+def _run_neopixel_color_brightness_phase(
+    client: CoordinatorClient,
+    target: str,
+    num_pixels: int,
+    is_rgbw: bool = False,
+) -> None:
+    """
+    Appended [V] verification phase for per-pixel index & color brightness control:
+      1. Sets pixels 2, 3, 4 to RED=64, BLUE=32 -> NeoUpdate -> hold 1.0s
+      2. Sets pixel 3 BLUE=255 (leaving pixel 3 RED=64 and pixels 2, 4 unchanged) -> NeoUpdate -> hold 1.0s
+      3. Repeats twice, then clears the strip.
+    """
+    if num_pixels < 5:
+        print(f"\n[!] Skipping pixel 2,3,4 brightness test (strand only has {num_pixels} pixels; need >= 5).")
+        return
+
+    print("\n" + "-" * 65)
+    print("--- [NEO] PER-PIXEL COLOR & BRIGHTNESS CONTROL TEST (Pixels 2, 3, 4) ---")
+    print("Sequence (2 cycles):")
+    print("  1. Pixels 2, 3, 4 -> RED=64, BLUE=32 (hold 1.0s)")
+    print("  2. Pixel 3        -> BLUE=255 (RED=64 kept, pixels 2 & 4 unchanged, hold 1.0s)")
+    print("-" * 65)
+
+    clear_neopixels(client, target=target, num_pixels=num_pixels)
+    time.sleep(0.1)
+
+    for cycle in range(1, 3):
+        print(f"\n[>] Brightness Test Cycle {cycle}/2:")
+        print("    - Setting pixels 2, 3, 4 to RED=64, BLUE=32 (hold 1.0s)...")
+        for idx in (2, 3, 4):
+            _send_neo_cmd(client, target, f"NeoRED {idx} 64")
+            _send_neo_cmd(client, target, f"NeoGREEN {idx} 0")
+            _send_neo_cmd(client, target, f"NeoBLUE {idx} 32")
+            if is_rgbw:
+                _send_neo_cmd(client, target, f"NeoWHITE {idx} 0")
+        _send_neo_cmd(client, target, "NeoUpdate")
+        time.sleep(1.0)
+
+        print("    - Setting pixel 3 BLUE=255 (hold 1.0s)...")
+        _send_neo_cmd(client, target, "NeoBLUE 3 255")
+        _send_neo_cmd(client, target, "NeoUpdate")
+        time.sleep(1.0)
+
+    print("[+] Per-pixel color & brightness control test complete.")
+
+
+def run_RGBneopixel_test(
     client: CoordinatorClient,
     target: str = "Kitchen",
     pin: int = 19,
@@ -1589,7 +1684,7 @@ def run_neopixel_test(
     brightness: int = 128
 ) -> bool:
     """
-    Validates NeoPixel WS2812B strand on target node (default: Kitchen Pin 19, configurable pixels):
+    Validates NeoPixel WS2812B RGB strand on target node (default: Kitchen Pin 19, configurable pixels):
     Starts at LED 1. For each LED:
       1. Red LED on at brightness 128 -> wait 0.5s
       2. Red LED off -> wait 0.5s
@@ -1600,20 +1695,22 @@ def run_neopixel_test(
     Continues cycling strand until user hits ESC.
     """
     print("\n" + "=" * 65)
-    print(f"--- [NEO] {num_pixels}-NEOPIXEL STRAND STEP TEST ---")
+    print(f"--- [NEO-RGB] {num_pixels}-NEOPIXEL WS2812 RGB STRAND STEP TEST ---")
     print(f"Target Node:  {target} (ESP32-C6)")
     print(f"Hardware:     Pin {pin} -> 74HCT125 Level Shifter -> {num_pixels}-WS2812B NeoPixel Strand")
+    print(f"Model/Type:   NeoType 0 (WS2812 / WS2812B RGB)")
     print(f"Brightness:   {brightness} (out of 255)")
     print(f"Strand Delay: {update_delay:.1f}s between each update")
     print(f"Sequence:     For LED 1..{num_pixels}: Red ON -> OFF -> Green ON -> ZERO -> Blue ON -> OFF")
     print("Action:       Cycling strand continuously. Press [ESC] to stop.")
     print("=" * 65)
 
-    setup_neopixel(client, target=target, pin=pin, num_pixels=num_pixels)
+    setup_neopixel(client, target=target, pin=pin, num_pixels=num_pixels, neotype=0)
     flush_console_keys()
 
     cycle_count = 0
     stopped = False
+    interrupted = False
 
     try:
         while not stopped:
@@ -1628,7 +1725,7 @@ def run_neopixel_test(
                 pixel_num = p + 1
                 print(f"  [*] Pixel {pixel_num}/{num_pixels} (Index {p}):")
 
-                # 1. Red on at 128
+                # 1. Red on at brightness
                 print(f"      - Red ON ({brightness})...")
                 set_neopixel_red(client, target, p, val=brightness)
                 if sleep_or_esc(update_delay):
@@ -1642,7 +1739,7 @@ def run_neopixel_test(
                     stopped = True
                     break
 
-                # 3. Green on at 128
+                # 3. Green on at brightness
                 print(f"      - Green ON ({brightness})...")
                 set_neopixel_green(client, target, p, val=brightness)
                 if sleep_or_esc(update_delay):
@@ -1656,7 +1753,7 @@ def run_neopixel_test(
                     stopped = True
                     break
 
-                # 5. Blue on at 128
+                # 5. Blue on at brightness
                 print(f"      - Blue ON ({brightness})...")
                 set_neopixel_blue(client, target, p, val=brightness)
                 if sleep_or_esc(update_delay):
@@ -1672,14 +1769,264 @@ def run_neopixel_test(
 
     except KeyboardInterrupt:
         stopped = True
+        interrupted = True
 
-    finally:
-        print(f"\n[*] Clearing all {num_pixels} NeoPixels to black on {target}...")
-        clear_neopixels(client, target=target, num_pixels=num_pixels)
-        flush_console_keys()
+    if not interrupted:
+        try:
+            _run_neopixel_color_brightness_phase(client, target=target, num_pixels=num_pixels, is_rgbw=False)
+        except KeyboardInterrupt:
+            pass
+
+    print(f"\n[*] Clearing all {num_pixels} NeoPixels to black on {target}...")
+    clear_neopixels(client, target=target, num_pixels=num_pixels)
+    flush_console_keys()
 
     print("-" * 65)
-    print(f"[+] Completed {cycle_count} strand cycle(s). NeoPixel test stopped cleanly.")
+    print(f"[+] Completed {cycle_count} strand cycle(s). NeoPixel RGB test stopped cleanly.")
+    return True
+
+
+def run_RGBWneopixel_test(
+    client: CoordinatorClient,
+    target: str = "Kitchen",
+    pin: int = 19,
+    num_pixels: int = 16,
+    update_delay: float = 0.5,
+    brightness: int = 128
+) -> bool:
+    """
+    Validates NeoPixel SK6812 RGBW strand on target node (default: Kitchen Pin 19, configurable pixels):
+    Starts at LED 1. For each LED:
+      1. Red LED on at brightness 128 -> wait 0.5s
+      2. Red LED off -> wait 0.5s
+      3. Green LED on at brightness 128 -> wait 0.5s
+      4. Green LED zero (off) -> wait 0.5s
+      5. Blue LED on at brightness 128 -> wait 0.5s
+      6. Blue LED off -> wait 0.5s
+      7. White LED on at brightness 128 -> wait 0.5s
+      8. White LED off -> wait 0.5s
+    Continues cycling strand until user hits ESC.
+    """
+    print("\n" + "=" * 65)
+    print(f"--- [NEO-RGBW] {num_pixels}-NEOPIXEL SK6812 RGBW STRAND STEP TEST ---")
+    print(f"Target Node:  {target} (ESP32-C6)")
+    print(f"Hardware:     Pin {pin} -> 74HCT125 Level Shifter -> {num_pixels}-SK6812 RGBW NeoPixel Strand")
+    print(f"Model/Type:   NeoType 1 (SK6812 RGBW with dedicated White LED)")
+    print(f"Brightness:   {brightness} (out of 255)")
+    print(f"Strand Delay: {update_delay:.1f}s between each update")
+    print(f"Sequence:     For LED 1..{num_pixels}: Red ON -> OFF -> Green ON -> ZERO -> Blue ON -> OFF -> White ON -> OFF")
+    print("Action:       Cycling strand continuously. Press [ESC] to stop.")
+    print("=" * 65)
+
+    setup_neopixel(client, target=target, pin=pin, num_pixels=num_pixels, neotype=1)
+    flush_console_keys()
+
+    cycle_count = 0
+    stopped = False
+    interrupted = False
+
+    try:
+        while not stopped:
+            cycle_count += 1
+            print(f"\n[>] --- Starting Strand Cycle #{cycle_count} ---")
+
+            for p in range(num_pixels):
+                if check_esc_key():
+                    stopped = True
+                    break
+
+                pixel_num = p + 1
+                print(f"  [*] Pixel {pixel_num}/{num_pixels} (Index {p}):")
+
+                # 1. Red on at brightness
+                print(f"      - Red ON ({brightness})...")
+                set_neopixel_red(client, target, p, val=brightness)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 2. Red off
+                print(f"      - Red OFF...")
+                turn_off_neopixel(client, target, p)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 3. Green on at brightness
+                print(f"      - Green ON ({brightness})...")
+                set_neopixel_green(client, target, p, val=brightness)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 4. Green zero (off)
+                print(f"      - Green ZERO...")
+                turn_off_neopixel(client, target, p)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 5. Blue on at brightness
+                print(f"      - Blue ON ({brightness})...")
+                set_neopixel_blue(client, target, p, val=brightness)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 6. Blue off
+                print(f"      - Blue OFF...")
+                turn_off_neopixel(client, target, p)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 7. White on at brightness
+                print(f"      - White ON ({brightness})...")
+                set_neopixel_white(client, target, p, val=brightness)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+                # 8. White off
+                print(f"      - White OFF...")
+                turn_off_neopixel(client, target, p)
+                if sleep_or_esc(update_delay):
+                    stopped = True
+                    break
+
+    except KeyboardInterrupt:
+        stopped = True
+        interrupted = True
+
+    if not interrupted:
+        try:
+            _run_neopixel_color_brightness_phase(client, target=target, num_pixels=num_pixels, is_rgbw=True)
+        except KeyboardInterrupt:
+            pass
+
+    print(f"\n[*] Clearing all {num_pixels} NeoPixels to black on {target}...")
+    clear_neopixels(client, target=target, num_pixels=num_pixels)
+    flush_console_keys()
+
+    print("-" * 65)
+    print(f"[+] Completed {cycle_count} strand cycle(s). NeoPixel RGBW test stopped cleanly.")
+    return True
+
+
+# Backward compatibility alias
+run_neopixel_test = run_RGBneopixel_test
+
+
+def _send_ditch_cmd(client: CoordinatorClient, target: str, subcmd: str, timeout: float = 1.5) -> bool:
+    """Sends a ditch light command to target node and waits for ACK/OK."""
+    got_ack = threading.Event()
+
+    def on_rx(msg: str):
+        if f"< {target}:" in msg and ("[ACK]" in msg or "DITCH" in msg or "OK" in msg):
+            got_ack.set()
+
+    client.add_rx_callback(on_rx)
+    cmd = f"{target} {subcmd}"
+    print(f"  [>] Sending: \"{cmd}\"")
+    client.send_line(cmd)
+    success = got_ack.wait(timeout=timeout)
+    client.remove_rx_callback(on_rx)
+    if not success:
+        client.send_line(cmd)
+        time.sleep(0.08)
+    return True
+
+
+def run_ditch_lights_test(
+    client: CoordinatorClient,
+    target: str = "Kitchen",
+    pin: int = 19,
+    num_pixels: int = 16,
+) -> bool:
+    """
+    Validates locomotive RGBW ditch lights with incandescent filament transitions:
+      1. Configures SK6812 RGBW strand (NeoType 1, NeoGPIO <pin> <num_pixels>).
+      2. Assigns 1-based strand indices 2..5:
+         - ditch_f1_idx 2, ditch_f2_idx 3 (Front pair)
+         - ditch_r1_idx 4, ditch_r2_idx 5 (Rear pair)
+      3. Front ON (2s) -> Front OFF (1s)
+      4. Rear ON (2s)  -> Rear OFF (1s)
+      5. Front Alternate 500ms (4s) -> Front OFF
+      6. Rear Alternate 500ms (4s)  -> Rear OFF
+    """
+    if num_pixels < 5:
+        num_pixels = 5
+
+    print("\n" + "=" * 65)
+    print("--- [DITCH] LOCOMOTIVE RGBW DITCH LIGHTS TEST ---")
+    print(f"Target Node:  {target} (ESP32-C6)")
+    print(f"Hardware:     Pin {pin} -> 74HCT125 Level Shifter -> SK6812 RGBW Strand ({num_pixels} pixels)")
+    print("Indices:      Front = 2 & 3 (ditch_f1_idx 2, ditch_f2_idx 3)")
+    print("              Rear  = 4 & 5 (ditch_r1_idx 4, ditch_r2_idx 5)")
+    print("Passes:       Pass 1 @ ditch_bright 255 (100%), Pass 2 @ ditch_bright 128 (50%)")
+    print("Sequence:     Front ON (2s) -> OFF (1s) -> Rear ON (2s) -> OFF (1s)")
+    print("              -> Front Alt (4s) -> OFF -> Rear Alt (4s) -> OFF")
+    print("=" * 65)
+
+    setup_neopixel(client, target=target, pin=pin, num_pixels=num_pixels, neotype=1)
+    time.sleep(0.1)
+
+    print("\n[>] Assigning ditch light strand indices 2..5...")
+    _send_ditch_cmd(client, target, "ditch_f1_idx 2")
+    _send_ditch_cmd(client, target, "ditch_f2_idx 3")
+    _send_ditch_cmd(client, target, "ditch_r1_idx 4")
+    _send_ditch_cmd(client, target, "ditch_r2_idx 5")
+    time.sleep(0.1)
+
+    try:
+        for pass_idx, bright in enumerate((255, 128), start=1):
+            print("\n" + "-" * 65)
+            print(f">>> [PASS {pass_idx}/2] Running Ditch Lights Sequence at Brightness {bright}/255 <<<")
+            print("-" * 65)
+            _send_ditch_cmd(client, target, f"ditch_bright {bright}")
+            time.sleep(0.1)
+
+            print(f"\n[1/8] Front ditch lights ON (indices 2 & 3, bright={bright}) for 2 seconds...")
+            _send_ditch_cmd(client, target, "ditch_f 1")
+            time.sleep(2.0)
+
+            print("[2/8] Front ditch lights OFF for 1 second...")
+            _send_ditch_cmd(client, target, "ditch_f 0")
+            time.sleep(1.0)
+
+            print(f"[3/8] Rear ditch lights ON (indices 4 & 5, bright={bright}) for 2 seconds...")
+            _send_ditch_cmd(client, target, "ditch_r 1")
+            time.sleep(2.0)
+
+            print("[4/8] Rear ditch lights OFF for 1 second...")
+            _send_ditch_cmd(client, target, "ditch_r 0")
+            time.sleep(1.0)
+
+            print(f"[5/8] Front ditch lights ALTERNATING (500 ms, bright={bright}) for 4 seconds...")
+            _send_ditch_cmd(client, target, "ditch_f 2")
+            time.sleep(4.0)
+
+            print("[6/8] Front ditch lights OFF...")
+            _send_ditch_cmd(client, target, "ditch_f 0")
+            time.sleep(0.5)
+
+            print(f"[7/8] Rear ditch lights ALTERNATING (500 ms, bright={bright}) for 4 seconds...")
+            _send_ditch_cmd(client, target, "ditch_r 2")
+            time.sleep(4.0)
+
+            print("[8/8] Rear ditch lights OFF...")
+            _send_ditch_cmd(client, target, "ditch_r 0")
+            time.sleep(0.5)
+
+    except KeyboardInterrupt:
+        print("\n[!] Ditch lights test interrupted by user.")
+        _send_ditch_cmd(client, target, "ditch_f 0")
+        _send_ditch_cmd(client, target, "ditch_r 0")
+        return False
+
+    _send_ditch_cmd(client, target, "ditch_bright 255")
+    print("-" * 65)
+    print("[+] Locomotive RGBW Ditch Lights test (255 & 128 brightness) complete.")
     return True
 
 
@@ -2690,85 +3037,76 @@ def run_proximity_test(
     print(f"Timestamp:          {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 68)
 
-    def on_rx(msg: str):
-        print(f"  <-- [RX] {msg}")
+    # Step 1: Setup I2Cmux, select Port 0, and initialize APDS9930 Proximity on Port 0
+    if not setup_proximity(client, target=target, mux_port=mux_port, mux_addr=mux_addr, init_mux=True, timeout=3.0):
+        print(f"[-] TEST FAILED: Timed out waiting for 'SETUP PROX OK' on {target} (I2Cmux Port {mux_port}).")
+        return False
+    time.sleep(0.2)
 
-    client.add_rx_callback(on_rx)
+    # Step 2: Configure Phase 1 hysteresis thresholds [200, 500]
+    set_proximity_thresholds(client, target=target, low_thrsh=low_thrsh, high_thrsh=high_thrsh)
 
+    # Step 3: Read baseline proximity reading on I2Cmux Port 0
+    print(f"\n[>] Reading baseline proximity on I2Cmux Port {mux_port}...")
+    baseline = read_proximity_val(client, target=target, mux_port=mux_port, timeout=3.0)
+    if baseline is not None:
+        print(f"[+] Baseline proximity reading (PROXval_mx{mux_port}): {baseline}")
+    else:
+        print(f"[!] Warning: Could not read instantaneous baseline proximity reading, continuing.")
+
+    # Step 4: Phase 1 Detection & Removal Cycle at [200, 500] on Port 0
+    if not _run_proximity_cycle(client, phase_label="PHASE 1/3 (PORT 0)", low_thrsh=low_thrsh, high_thrsh=high_thrsh, mux_port=mux_port, timeout=timeout):
+        return False
+
+    print(f"\n[+] Phase 1 ([{low_thrsh}, {high_thrsh}]) PASSED! Updating [ProxLowThrsh, ProxHighThrsh] to [{low_thrsh2}, {high_thrsh2}]...")
+    time.sleep(0.3)
+
+    # Step 5: Update hysteresis thresholds to [400, 800] and run Phase 2 on Port 0
+    set_proximity_thresholds(client, target=target, low_thrsh=low_thrsh2, high_thrsh=high_thrsh2)
+    time.sleep(0.2)
+
+    if not _run_proximity_cycle(client, phase_label="PHASE 2/3 (PORT 0)", low_thrsh=low_thrsh2, high_thrsh=high_thrsh2, mux_port=mux_port, timeout=timeout):
+        return False
+
+    print(f"\n[+] Port {mux_port} tests PASSED! Now initializing second APDS9930 on I2Cmux Port {mux_port2}...")
+    time.sleep(0.3)
+
+    # Step 6: Setup APDS9930 Proximity on I2Cmux Port 1 (without resetting the mux)
+    if not setup_proximity(client, target=target, mux_port=mux_port2, mux_addr=mux_addr, init_mux=False, timeout=3.0):
+        print(f"[-] TEST FAILED: Timed out waiting for 'SETUP PROX OK' on {target} (I2Cmux Port {mux_port2}).")
+        return False
+    time.sleep(0.2)
+
+    # Prompt user to cover Port 1 sensor and wait for 'Car Detected_mx1'
+    det_token2 = f"Detected_mx{mux_port2}"
+    det_label2 = f"Car {det_token2}"
+    port1_detected = threading.Event()
+    port1_val = [None]
+
+    def on_port1_prox(msg: str):
+        if det_label2 in msg:
+            parts = msg.strip().split()
+            for i, p in enumerate(parts):
+                if p == det_token2 and i + 1 < len(parts):
+                    port1_val[0] = parts[i + 1]
+            port1_detected.set()
+
+    client.add_rx_callback(on_port1_prox)
     try:
-        # Step 1: Setup I2Cmux, select Port 0, and initialize APDS9930 Proximity on Port 0
-        if not setup_proximity(client, target=target, mux_port=mux_port, mux_addr=mux_addr, init_mux=True, timeout=3.0):
-            print(f"[-] TEST FAILED: Timed out waiting for 'SETUP PROX OK' on {target} (I2Cmux Port {mux_port}).")
-            return False
-        time.sleep(0.2)
-
-        # Step 2: Configure Phase 1 hysteresis thresholds [200, 500]
-        set_proximity_thresholds(client, target=target, low_thrsh=low_thrsh, high_thrsh=high_thrsh)
-
-        # Step 3: Read baseline proximity reading on I2Cmux Port 0
-        print(f"\n[>] Reading baseline proximity on I2Cmux Port {mux_port}...")
-        baseline = read_proximity_val(client, target=target, mux_port=mux_port, timeout=3.0)
-        if baseline is not None:
-            print(f"[+] Baseline proximity reading (PROXval_mx{mux_port}): {baseline}")
-        else:
-            print(f"[!] Warning: Could not read instantaneous baseline proximity reading, continuing.")
-
-        # Step 4: Phase 1 Detection & Removal Cycle at [200, 500] on Port 0
-        if not _run_proximity_cycle(client, phase_label="PHASE 1/3 (PORT 0)", low_thrsh=low_thrsh, high_thrsh=high_thrsh, mux_port=mux_port, timeout=timeout):
-            return False
-
-        print(f"\n[+] Phase 1 ([{low_thrsh}, {high_thrsh}]) PASSED! Updating [ProxLowThrsh, ProxHighThrsh] to [{low_thrsh2}, {high_thrsh2}]...")
-        time.sleep(0.3)
-
-        # Step 5: Update hysteresis thresholds to [400, 800] and run Phase 2 on Port 0
-        set_proximity_thresholds(client, target=target, low_thrsh=low_thrsh2, high_thrsh=high_thrsh2)
-        time.sleep(0.2)
-
-        if not _run_proximity_cycle(client, phase_label="PHASE 2/3 (PORT 0)", low_thrsh=low_thrsh2, high_thrsh=high_thrsh2, mux_port=mux_port, timeout=timeout):
-            return False
-
-        print(f"\n[+] Port {mux_port} tests PASSED! Now initializing second APDS9930 on I2Cmux Port {mux_port2}...")
-        time.sleep(0.3)
-
-        # Step 6: Setup APDS9930 Proximity on I2Cmux Port 1 (without resetting the mux)
-        if not setup_proximity(client, target=target, mux_port=mux_port2, mux_addr=mux_addr, init_mux=False, timeout=3.0):
-            print(f"[-] TEST FAILED: Timed out waiting for 'SETUP PROX OK' on {target} (I2Cmux Port {mux_port2}).")
-            return False
-        time.sleep(0.2)
-
-        # Prompt user to cover Port 1 sensor and wait for 'Car Detected_mx1'
-        det_token2 = f"Detected_mx{mux_port2}"
-        det_label2 = f"Car {det_token2}"
-        port1_detected = threading.Event()
-        port1_val = [None]
-
-        def on_port1_prox(msg: str):
-            if det_label2 in msg:
-                parts = msg.strip().split()
-                for i, p in enumerate(parts):
-                    if p == det_token2 and i + 1 < len(parts):
-                        port1_val[0] = parts[i + 1]
-                port1_detected.set()
-
-        client.add_rx_callback(on_port1_prox)
-        try:
-            print("\n" + "-" * 65)
-            print(f">>> [PHASE 3/3 (PORT {mux_port2})] Second Proximity Sensor on I2Cmux Port {mux_port2} (_mx{mux_port2}) <<<")
-            print(f">>> ACTION REQUIRED: Cover the I2Cmux Port {mux_port2} APDS9930 sensor (proximity > {high_thrsh2}). <<<")
-            print(f"Waiting up to {int(timeout)} seconds for '{det_label2}' event from {target}...")
-            got_port1 = port1_detected.wait(timeout=timeout)
-        finally:
-            client.remove_rx_callback(on_port1_prox)
-
-        if not got_port1:
-            print(f"\n[-] PHASE 3/3 FAILED: Timed out waiting for '{det_label2}' event from Port {mux_port2} sensor.")
-            return False
-
-        val2_str = f" (reading: {port1_val[0]})" if port1_val[0] else ""
-        print(f"\n[+] [PHASE 3/3 (PORT {mux_port2})] CLOSE PROXIMITY ('{det_label2}'){val2_str} verified over Zigbee!")
-
+        print("\n" + "-" * 65)
+        print(f">>> [PHASE 3/3 (PORT {mux_port2})] Second Proximity Sensor on I2Cmux Port {mux_port2} (_mx{mux_port2}) <<<")
+        print(f">>> ACTION REQUIRED: Cover the I2Cmux Port {mux_port2} APDS9930 sensor (proximity > {high_thrsh2}). <<<")
+        print(f"Waiting up to {int(timeout)} seconds for '{det_label2}' event from {target}...")
+        got_port1 = port1_detected.wait(timeout=timeout)
     finally:
-        client.remove_rx_callback(on_rx)
+        client.remove_rx_callback(on_port1_prox)
+
+    if not got_port1:
+        print(f"\n[-] PHASE 3/3 FAILED: Timed out waiting for '{det_label2}' event from Port {mux_port2} sensor.")
+        return False
+
+    val2_str = f" (reading: {port1_val[0]})" if port1_val[0] else ""
+    print(f"\n[+] [PHASE 3/3 (PORT {mux_port2})] CLOSE PROXIMITY ('{det_label2}'){val2_str} verified over Zigbee!")
 
     print("-" * 68)
     print(
@@ -5803,7 +6141,9 @@ def main():
     parser.add_argument("--compass-addr", type=int, default=13, help="I2C address for QMC5883L compass (default: 13 / 0x0D)")
     parser.add_argument("--rgb", "--rgb-fade", action="store_true", help="Run Garage three-color RGB LED PWM fade cycle test (Pins 18, 20, 19) and exit")
     parser.add_argument("--rgb-duration", type=float, default=1.0, help="Duration in seconds for each color 0-100-0%% fade cycle (default: 1.0s)")
-    parser.add_argument("--neopixel", "--neo", "--strand", action="store_true", help="Run NeoPixel strand step test (configurable pin and count) and exit")
+    parser.add_argument("--neopixel", "--neo", "--strand", action="store_true", help="Run WS2812 RGB NeoPixel strand step test (configurable pin and count) and exit")
+    parser.add_argument("--neopixel-rgbw", "--rgbw", action="store_true", help="Run SK6812 RGBW NeoPixel strand step test (configurable pin and count) and exit")
+    parser.add_argument("--ditch", "--ditch-lights", action="store_true", help="Run Locomotive RGBW Ditch Lights test (indices 2..5, front/rear ON/OFF/alternate) and exit")
     parser.add_argument("--neopixel-pin", type=int, default=19, help="GPIO pin for NeoPixel data line (default: 19)")
     parser.add_argument("--neopixel-count", type=int, default=16, help="Number of NeoPixels in strand (default: 16, e.g. 7)")
     parser.add_argument("--neopixel-delay", "--neopixel-duration", type=float, default=0.5, help="Delay in seconds between each LED strand update (default: 0.5s)")
@@ -5924,8 +6264,16 @@ def main():
             passed = run_garage_rgb_fade_test(client, target=args.garage, fade_duration=args.rgb_duration)
             sys.exit(0 if passed else 1)
 
+        if args.ditch:
+            passed = run_ditch_lights_test(client, target=args.target, pin=args.neopixel_pin, num_pixels=args.neopixel_count)
+            sys.exit(0 if passed else 1)
+
+        if args.neopixel_rgbw:
+            passed = run_RGBWneopixel_test(client, target=args.target, pin=args.neopixel_pin, num_pixels=args.neopixel_count, update_delay=args.neopixel_delay, brightness=args.neopixel_brightness)
+            sys.exit(0 if passed else 1)
+
         if args.neopixel:
-            passed = run_neopixel_test(client, target=args.target, pin=args.neopixel_pin, num_pixels=args.neopixel_count, update_delay=args.neopixel_delay, brightness=args.neopixel_brightness)
+            passed = run_RGBneopixel_test(client, target=args.target, pin=args.neopixel_pin, num_pixels=args.neopixel_count, update_delay=args.neopixel_delay, brightness=args.neopixel_brightness)
             sys.exit(0 if passed else 1)
 
         if args.unipolar:
@@ -6030,7 +6378,8 @@ def main():
             print("  [D] APDS9930 Proximity Test     (I2Cmux Port 0 2-Phase Cycle + Port 1 Cover Detection)")
             print("  [F] QMC5883L 12-Threshold Test  (X,Y,Z +/- [LowMag=1000, HighMag=2000])")
             print("  [L] Garage RGB LED Fade Cycle   (Pins 18, 20, 19 PWM Fade 0-100%)")
-            print("  [V] NeoPixel Strand Test        (Kitchen: Red ON->OFF -> Green ON->ZERO -> Blue ON->OFF)")
+            print("  [V] NeoPixel Strand Test        (Kitchen: WS2812 RGB or SK6812 RGBW Step Rotation)")
+            print("  [K] Locomotive Ditch Lights     (Kitchen RGBW idx 2..5: Front/Rear ON, OFF, 500ms Alternate)")
             print("  [U] Unipolar Stepper Test       (Garage: Fwd/Bkw, Half Speed & Accel/Decel Ramp)")
             print("  [H] Bipolar Stepper Test        (Garage DRV8833 @ 5V: 180 Full-Steps & 360 Half-Steps)")
             print()
@@ -6052,7 +6401,7 @@ def main():
             print("  [X] Exit")
             print("=======================================================")
 
-            choice = input("Enter selection [0-9, A, S, M, I, D, R, G, B, E, C, Z, F, Q, L, V, U, H, W, J, Y, N, P, T, X]: ").strip().upper()
+            choice = input("Enter selection [0-9, A, S, M, I, D, R, G, B, E, C, Z, F, Q, L, V, K, U, H, W, J, Y, N, P, T, X]: ").strip().upper()
 
             if choice == "1":
                 run_full_regression_suite(client, target=args.target, garage_target=args.garage, blink_count=args.count, blinkx_count=args.count)
@@ -6108,12 +6457,26 @@ def main():
                 run_compass_stream(client, target=args.target, addr=args.compass_addr)
             elif choice in ("L", "RGB", "FADE", "RGBLED", "LEDFADE"):
                 run_garage_rgb_fade_test(client, target=args.garage, fade_duration=args.rgb_duration)
-            elif choice in ("V", "NEO", "NEOPIXEL", "PIXEL", "STRAND"):
+            elif choice in ("V", "NEO", "NEOPIXEL", "PIXEL", "STRAND", "RGBW", "SK6812"):
+                type_default = "2" if choice in ("RGBW", "SK6812") else "1"
+                type_input = input(f"Select NeoPixel type ([1] RGB WS2812, [2] RGBW SK6812) [{type_default}]: ").strip()
+                if not type_input:
+                    type_input = type_default
+                is_rgbw = (type_input == "2" or "RGBW" in type_input.upper() or type_input.upper() == "W")
                 pixels_input = input(f"Enter number of NeoPixels [{args.neopixel_count}]: ").strip()
                 num_pixels = int(pixels_input) if (pixels_input.isdigit() and int(pixels_input) > 0) else args.neopixel_count
                 pin_input = input(f"Enter NeoPixel GPIO pin [{args.neopixel_pin}]: ").strip()
                 pin = int(pin_input) if (pin_input.isdigit() and int(pin_input) >= 0) else args.neopixel_pin
-                run_neopixel_test(client, target=args.target, pin=pin, num_pixels=num_pixels, update_delay=args.neopixel_delay, brightness=args.neopixel_brightness)
+                if is_rgbw:
+                    run_RGBWneopixel_test(client, target=args.target, pin=pin, num_pixels=num_pixels, update_delay=args.neopixel_delay, brightness=args.neopixel_brightness)
+                else:
+                    run_RGBneopixel_test(client, target=args.target, pin=pin, num_pixels=num_pixels, update_delay=args.neopixel_delay, brightness=args.neopixel_brightness)
+            elif choice in ("K", "DITCH", "DITCHLIGHTS"):
+                pixels_input = input(f"Enter number of RGBW NeoPixels [{args.neopixel_count}]: ").strip()
+                num_pixels = int(pixels_input) if (pixels_input.isdigit() and int(pixels_input) >= 5) else max(5, args.neopixel_count)
+                pin_input = input(f"Enter NeoPixel GPIO pin [{args.neopixel_pin}]: ").strip()
+                pin = int(pin_input) if (pin_input.isdigit() and int(pin_input) >= 0) else args.neopixel_pin
+                run_ditch_lights_test(client, target=args.target, pin=pin, num_pixels=num_pixels)
             elif choice in ("U", "UNIPOLAR", "UNISTEP"):
                 steps_str = input(f"Enter number of steps to test [{args.uni_steps}]: ").strip()
                 steps = int(steps_str) if (steps_str.isdigit() and int(steps_str) > 0) else args.uni_steps

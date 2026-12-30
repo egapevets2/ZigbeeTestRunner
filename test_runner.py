@@ -2030,6 +2030,183 @@ def run_ditch_lights_test(
     return True
 
 
+def setup_cap1188(
+    client: CoordinatorClient,
+    target: str = "N2",
+    addr: int = 0x29,
+    timeout: float = 3.0,
+) -> bool:
+    """Initializes a CAP1188 8-channel capacitive touch sensor on target node at specified 7-bit I2C address."""
+    got_ok = threading.Event()
+    got_fail = threading.Event()
+    fail_detail = [""]
+
+    def on_rx(msg: str):
+        if f"< {target}:" in msg:
+            if "SETUP CAP1188 OK" in msg:
+                got_ok.set()
+            elif "SETUP CAP1188 FAIL" in msg:
+                fail_detail[0] = msg.strip()
+                got_fail.set()
+
+    client.add_rx_callback(on_rx)
+    cmd = f"{target} SetupCap1188 {addr}"
+    print(f"[>] Initializing CAP1188 on {target} at 0x{addr:02X} ({addr}): \"{cmd}\"")
+    start_time = time.time()
+    client.send_line(cmd)
+
+    deadline = start_time + timeout
+    while time.time() < deadline:
+        if got_ok.is_set() or got_fail.is_set():
+            break
+        time.sleep(0.02)
+
+    client.remove_rx_callback(on_rx)
+    elapsed = (time.time() - start_time) * 1000.0
+
+    if got_ok.is_set():
+        print(f"[+] CAP1188 at 0x{addr:02X} ({addr}) initialized on {target} ({elapsed:.1f}ms).")
+        return True
+    if got_fail.is_set():
+        print(f"[-] CAP1188 at 0x{addr:02X} ({addr}) failed on {target}: {fail_detail[0]}")
+        return False
+    print(f"[-] Timed out waiting for SETUP CAP1188 OK at 0x{addr:02X} ({addr}) on {target}.")
+    return False
+
+
+def set_cap1188_hold_time(
+    client: CoordinatorClient,
+    target: str = "N2",
+    hold_ms: int = 1000,
+    timeout: float = 2.0,
+) -> bool:
+    """Configures CAP1188 TouchHoldTime in milliseconds on target node."""
+    got_ack = threading.Event()
+
+    def on_rx(msg: str):
+        if f"< {target}:" in msg and ("GOT TOUCHHOLDTIME OK" in msg or "[ACK]" in msg):
+            got_ack.set()
+
+    client.add_rx_callback(on_rx)
+    cmd = f"{target} TouchHoldTime {hold_ms}"
+    print(f"[>] Setting CAP1188 hold time to {hold_ms} ms: \"{cmd}\"")
+    client.send_line(cmd)
+    success = got_ack.wait(timeout=timeout)
+    client.remove_rx_callback(on_rx)
+    if success:
+        print(f"[+] TouchHoldTime set to {hold_ms} ms on {target}.")
+    else:
+        print(f"[!] Warning: No ACK for '{cmd}', continuing.")
+    return success
+
+
+def run_cap1188_test(
+    client: CoordinatorClient,
+    target: str = "N2",
+    addr1: int = 0x29,
+    addr2: int = 0x28,
+    hold_ms: int = 1000,
+    timeout: float = 40.0,
+) -> bool:
+    """
+    Interactive sequential pad test for two CAP1188 8-channel capacitive touch modules on N2
+    (I2C SDA=GPIO22, SCL=GPIO23):
+      - Module 1: default 0x29 (41 dec)
+      - Module 2: default 0x28 (40 dec, ADDR_COMM strapped HIGH)
+    Sets TouchHoldTime to `hold_ms` (default 1000 ms), then prompts the user to touch and hold
+    pads 1..8 on Module 1 in sequence, then pads 1..8 on Module 2.
+    """
+    print("\n" + "=" * 68)
+    print("--- [TEST O] DUAL CAP1188 CAPACITIVE TOUCH SENSOR TEST ---")
+    print(f"Target Node:  {target} (ESP32-C6 I2C SDA=GPIO22, SCL=GPIO23)")
+    print(f"Module 1:     CAP1188 @ 0x{addr1:02X} ({addr1} dec) - 8 pads (CS1..CS8)")
+    print(f"Module 2:     CAP1188 @ 0x{addr2:02X} ({addr2} dec) - 8 pads (CS1..CS8)")
+    print(f"Hold Time:    {hold_ms} ms (LEDs software-driven once hold time is met)")
+    print("Polling Rate: 20 ms (hardware-latched touch events)")
+    print(f"Action:       Touch & hold each pad for {hold_ms} ms until its LED lights. Press [ESC] to abort.")
+    print("=" * 68)
+
+    ok1 = setup_cap1188(client, target=target, addr=addr1)
+    time.sleep(0.15)
+    ok2 = setup_cap1188(client, target=target, addr=addr2)
+    time.sleep(0.15)
+
+    if not ok1 or not ok2:
+        print("\n[-] CAP1188 initialization failed for one or both modules.")
+        print("    Note: On standard CAP1188 breakouts, ADDR_COMM tied HIGH = 0x28 (40),")
+        print("    floating/150k pull-down = 0x29 (41), and direct short to GND selects SPI mode (not I2C).")
+        return False
+
+    set_cap1188_hold_time(client, target=target, hold_ms=hold_ms)
+    time.sleep(0.1)
+
+    flush_console_keys()
+    modules = [
+        ("Module 1", addr1),
+        ("Module 2", addr2),
+    ]
+
+    touch_pattern = re.compile(r"CapTouch_(\d+)\s+(\d+)")
+
+    try:
+        for mod_label, mod_addr in modules:
+            print("\n" + "-" * 65)
+            print(f">>> {mod_label} (CAP1188 @ 0x{mod_addr:02X} / {mod_addr} dec) - Pads 1..8 <<<")
+            print("-" * 65)
+
+            for expected_pad in range(1, 9):
+                matched_evt = threading.Event()
+
+                def on_rx(msg: str, exp_addr=mod_addr, exp_pad=expected_pad):
+                    if f"< {target}:" not in msg:
+                        return
+                    m = touch_pattern.search(msg)
+                    if m:
+                        rx_addr = int(m.group(1))
+                        rx_pad = int(m.group(2))
+                        if rx_addr == exp_addr and rx_pad == exp_pad:
+                            matched_evt.set()
+                        else:
+                            print(f"    [i] Saw touch on addr 0x{rx_addr:02X} ({rx_addr}) pad {rx_pad} (waiting for 0x{exp_addr:02X} pad {exp_pad})")
+
+                client.add_rx_callback(on_rx)
+                print(f"  >>> Touch & hold {mod_label} (0x{mod_addr:02X}) Pad {expected_pad}/8 (CS{expected_pad}) for {hold_ms} ms...")
+
+                deadline = time.time() + timeout
+                aborted = False
+                while time.time() < deadline:
+                    if matched_evt.is_set():
+                        break
+                    if check_esc_key():
+                        aborted = True
+                        break
+                    time.sleep(0.02)
+
+                client.remove_rx_callback(on_rx)
+
+                if aborted:
+                    print("\n[!] CAP1188 test aborted by user (ESC).")
+                    flush_console_keys()
+                    return False
+
+                if not matched_evt.is_set():
+                    print(f"\n[-] FAILED: Timed out waiting for {mod_label} (0x{mod_addr:02X}) Pad {expected_pad} (CapTouch_{mod_addr} {expected_pad}).")
+                    return False
+
+                print(f"  [+] {mod_label} (0x{mod_addr:02X}) Pad {expected_pad}/8 verified!")
+                time.sleep(0.15)
+
+    except KeyboardInterrupt:
+        print("\n[!] CAP1188 test interrupted by user.")
+        flush_console_keys()
+        return False
+
+    flush_console_keys()
+    print("-" * 68)
+    print(f"[+] TEST PASSED: All 16 pads verified across CAP1188 0x{addr1:02X} and 0x{addr2:02X} on {target}!")
+    return True
+
+
 UNIPOLAR_DEFAULT_DELAY_MS = 10
 
 
@@ -6169,6 +6346,10 @@ def main():
     parser.add_argument("--rotary", action="store_true", help="Run Keyes KY-040 Rotary Encoder test (N2 -> Kitchen OLED) and exit")
     parser.add_argument("--rotary-raw", "--rotary-z", "-z", action="store_true", help="Run [Z] Keyes KY-040 2-bit raw monitor test (Print-on-Change) and exit")
     parser.add_argument("--menu", action="store_true", help="Run multi-level OLED menu test (N2 Rotary -> Kitchen OLED) and exit")
+    parser.add_argument("--cap1188", "--touch", action="store_true", help="Run Dual CAP1188 capacitive touch sensor sequential pad test on N2 and exit")
+    parser.add_argument("--cap1188-addr1", type=int, default=0x29, help="I2C address for CAP1188 Module 1 (default: 41 / 0x29)")
+    parser.add_argument("--cap1188-addr2", type=int, default=0x28, help="I2C address for CAP1188 Module 2 (default: 40 / 0x28)")
+    parser.add_argument("--cap1188-hold", type=int, default=1000, help="TouchHoldTime in ms for CAP1188 test (default: 1000)")
     parser.add_argument("--i2c-latch", "--latch", action="store_true", help="Run [4] I2C Latched-Bus Fault Test and exit")
     parser.add_argument("--expected", nargs="+", default=DEFAULT_EXPECTED_ENDPOINTS, help="Expected endpoints for RF stats (default: Kitchen Garage N2 N1)")
 
@@ -6191,6 +6372,10 @@ def main():
 
         if args.menu:
             passed = run_oled_menu_test(client, rotary_target=args.n2, oled_target=args.target, oled_addr=args.oled_addr, expected_endpoints=args.expected)
+            sys.exit(0 if passed else 1)
+
+        if args.cap1188:
+            passed = run_cap1188_test(client, target=args.n2, addr1=args.cap1188_addr1, addr2=args.cap1188_addr2, hold_ms=args.cap1188_hold)
             sys.exit(0 if passed else 1)
 
         if args.rotary_raw:
@@ -6382,6 +6567,7 @@ def main():
             print("  [K] Locomotive Ditch Lights     (Kitchen RGBW idx 2..5: Front/Rear ON, OFF, 500ms Alternate)")
             print("  [U] Unipolar Stepper Test       (Garage: Fwd/Bkw, Half Speed & Accel/Decel Ramp)")
             print("  [H] Bipolar Stepper Test        (Garage DRV8833 @ 5V: 180 Full-Steps & 360 Half-Steps)")
+            print("  [O] Dual CAP1188 Touch Test     (N2 I2C [22,23]: Touch Pads 1..8 on 0x29 & 0x28 in Sequence)")
             print()
             print("  --- Various Functions ---")
             print("  [7] Read ADC Channel            (ReadADCA0 / ReadADCA1 / ReadADCA2)")
@@ -6401,7 +6587,7 @@ def main():
             print("  [X] Exit")
             print("=======================================================")
 
-            choice = input("Enter selection [0-9, A, S, M, I, D, R, G, B, E, C, Z, F, Q, L, V, K, U, H, W, J, Y, N, P, T, X]: ").strip().upper()
+            choice = input("Enter selection [0-9, A, S, M, I, D, R, G, B, E, C, Z, F, Q, L, V, K, U, H, O, W, J, Y, N, P, T, X]: ").strip().upper()
 
             if choice == "1":
                 run_full_regression_suite(client, target=args.target, garage_target=args.garage, blink_count=args.count, blinkx_count=args.count)
@@ -6497,6 +6683,8 @@ def main():
                     bp_gpio=2,
                     bn_gpio=0,
                 )
+            elif choice in ("O", "CAP", "CAP1188", "TOUCH"):
+                run_cap1188_test(client, target=args.n2, addr1=args.cap1188_addr1, addr2=args.cap1188_addr2, hold_ms=args.cap1188_hold)
             elif choice in ("W", "MESH"):
                 run_mesh_resilience_test(client, kitchen_target=args.target, garage_target=args.garage, kitchen_port=args.kitchen_port, garage_port=args.garage_port)
             elif choice in ("J", "RFDROP", "RFDROPBLINK"):
